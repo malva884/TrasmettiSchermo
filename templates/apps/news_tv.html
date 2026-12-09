@@ -131,7 +131,16 @@
   }
 
   window.addEventListener('message', function (e) {
-    if (e.data && e.data.type === 'unmute') unmute();
+    if (e.data && e.data.type === 'unmute') { unmute(); return; }
+    if (e.data && e.data.type === 'volume') {
+      // volume inviato dalla regia (/admin -> device_settings)
+      var vv = Math.max(0, Math.min(100, +e.data.value || 0));
+      video.volume = vv / 100;
+      WANT_AUDIO = vv > 0;
+      if (vv > 0 && video.muted) { unmute(); }
+      else if (vv === 0) { video.muted = true; }
+      refreshSndBadge();
+    }
   });
   ['click', 'touchend', 'keydown', 'pointerdown', 'mousedown']
     .forEach(function (ev) { window.addEventListener(ev, unmute); });

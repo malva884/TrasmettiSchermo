@@ -403,6 +403,18 @@ def emit_to_device(dev_id):
     socketio.emit("content", payload, to=f"dev:{dev_id}")
 
 
+def emit_device_settings(dev_id):
+    """Impostazioni per-schermo (zoom display). Evento dedicato: il feed
+    'content' e' broadcast di gruppo e non deve azzerare il setting del
+    singolo device. Inviato ad ogni join e ad ogni modifica da /admin."""
+    with state_lock:
+        dev = state["dispositivi"].get(dev_id) or {}
+        z = dev.get("zoom") or 1.0
+        v = dev.get("volume") or 0
+    socketio.emit("device_settings", {"zoom": z, "volume": v},
+                  to=f"dev:{dev_id}")
+
+
 def move_device_room(dev_id, old_group, new_group):
     """Sposta i sid del device dalla room del vecchio gruppo a quella nuova."""
     sids = set(device_sids.get(dev_id) or set())
@@ -981,6 +993,11 @@ def app_clock():
 @app.route("/apps/weather")
 def app_weather():
     return render_template("apps/weather.html")
+
+
+@app.route("/apps/clock_weather")
+def app_clock_weather():
+    return render_template("apps/clock_weather.html")
 
 
 @app.route("/apps/traffic")
@@ -1712,7 +1729,8 @@ def api_apps_geocode():
     return jsonify({"ok": True, "results": results})
 
 
-APP_TYPES = {"clock", "weather", "traffic", "social", "split", "news_tv", "task_board"}
+APP_TYPES = {"clock", "weather", "clock_weather", "traffic", "social",
+             "split", "news_tv", "task_board"}
 
 
 @app.route("/api/apps/news_tv", methods=["POST"])
@@ -1914,6 +1932,28 @@ def api_dispositivo(dev_id):
         old_group = dev.get("gruppo")
         if "nome" in data:
             dev["nome"] = str(data.get("nome") or "")[:60].strip()
+        if "zoom" in data:
+            # zoom display per-schermo (0.25x - 3.0x); 1.0 = rimuovi
+            try:
+                z = round(float(data.get("zoom") or 1.0), 2)
+            except (TypeError, ValueError):
+                z = 1.0
+            z = max(0.25, min(3.0, z))
+            if z == 1.0:
+                dev.pop("zoom", None)
+            else:
+                dev["zoom"] = z
+        if "volume" in data:
+            # volume riproduzione per-schermo (0-100); 0 = muto/rimuovi
+            try:
+                v = int(round(float(data.get("volume") or 0)))
+            except (TypeError, ValueError):
+                v = 0
+            v = max(0, min(100, v))
+            if v == 0:
+                dev.pop("volume", None)
+            else:
+                dev["volume"] = v
         if "gruppo" in data:
             new_group = str(data.get("gruppo") or "").strip() or UNASSIGNED
             if new_group != UNASSIGNED:
@@ -1925,6 +1965,8 @@ def api_dispositivo(dev_id):
     if "gruppo" in data and new_group != old_group:
         move_device_room(dev_id, old_group, new_group)
     emit_to_device(dev_id)
+    if "zoom" in data or "volume" in data:
+        emit_device_settings(dev_id)
     broadcast_stato()
     return jsonify({"ok": True, "device": dev})
 
@@ -2289,6 +2331,7 @@ def on_join(data):
             sid_group[sid] = group
             clients.setdefault(group, set()).add(sid)
         emit_to_device(dev_id)
+        emit_device_settings(dev_id)
     elif nome:
         # flusso legacy: player senza device_id punta direttamente il gruppo
         get_or_create_gruppo(nome)
@@ -2299,6 +2342,36 @@ def on_join(data):
     else:
         return
     broadcast_stato()
+
+
+@socketio.on("heartbeat")
+def on_heartbeat(data):
+    """Telemetria del player (ogni ~30s): contenuto attualmente mostrato,
+    stato pairing visibile, ultimo errore JS, persistenza localStorage.
+    Se il sid non e' associato a quel device_id (restart server o desync)
+    re-instrada su join_room -> re-push completo dello stato."""
+    data = data or {}
+    dev_id = (data.get("device_id") or "").strip()
+    if not dev_id:
+        return
+    sid = request.sid
+    if sid_device.get(sid) != dev_id:
+        on_join({"gruppo": data.get("gruppo"), "device_id": dev_id,
+                 "user_agent": data.get("user_agent")})
+    with state_lock:
+        dev = state["dispositivi"].get(dev_id)
+        if not dev:
+            return
+        dev["ultimo_visto"] = now_iso()
+        dev["client_url"] = str(data.get("url") or "")[:500]
+        dev["client_tipo"] = str(data.get("tipo") or "")[:40]
+        dev["client_idle"] = bool(data.get("idle_shown"))
+        dev["storage_ok"] = data.get("storage_ok") is not False
+        err = str(data.get("last_error") or "")[:300]
+        if err:
+            dev["client_last_error"] = err
+            dev["client_last_error_ts"] = now_iso()
+    save_config()
 
 
 @socketio.on("playlist_next")

@@ -97,9 +97,12 @@
   var ytApiLoading = false;
   var ytApiQueue = [];
   var current = INITIAL;
+  var ZOOM = 1.0; // impostazione per-schermo da /admin (device_settings)
+  var VOLUME = 0; // volume riproduzione 0-100 da /admin (0 = muto)
 
   // device_id persistente: generato una sola volta per browser/client
   var DEVICE_ID = null;
+  var STORAGE_OK = false;
   try {
     DEVICE_ID = localStorage.getItem('signage_device_id') ||
                 localStorage.getItem('ts_device_id');
@@ -107,6 +110,9 @@
       DEVICE_ID = 'TV-' + Math.random().toString(36).slice(2, 6).toUpperCase();
     }
     localStorage.setItem('signage_device_id', DEVICE_ID);
+    // se il browser (es. Tizen kiosk) ignora localStorage il device si
+    // re-registra come NUOVO a ogni reload -> segnalato via heartbeat
+    STORAGE_OK = localStorage.getItem('signage_device_id') === DEVICE_ID;
   } catch (e) {
     DEVICE_ID = 'TV-' + Math.random().toString(36).slice(2, 6).toUpperCase();
   }
@@ -142,7 +148,8 @@
     // embed HTTPS su youtube-nocookie: niente banner cookie su alcune TV
     // e niente blocchi Mixed Content quando il server gira in HTTPS (Coolify)
     var base = 'https://www.youtube-nocookie.com/embed/';
-    var params = 'autoplay=1&mute=1&rel=0&playsinline=1&loop=1';
+    // enablejsapi=1 permette i comandi postMessage (setVolume/mute/unMute)
+    var params = 'autoplay=1&mute=1&rel=0&playsinline=1&loop=1&enablejsapi=1';
     if (info.listId) {
       // playlist YouTube: loop=1 cicla l'intera lista
       return base + encodeURIComponent(info.videoId || 'videoseries') +
@@ -210,6 +217,58 @@
       '</div>';
   }
 
+  // zoom display per-schermo: ridimensiona a viewport/z poi scala di z
+  // (equivalente allo zoom del browser: il contenuto riempie sempre lo
+  // schermo ma e' reso come se il viewport fosse piu' piccolo/grande)
+  function applyZoom() {
+    var inv = 100 / ZOOM;
+    for (var i = 0; i < stage.children.length; i++) {
+      var el = stage.children[i];
+      el.style.width = inv + 'vw';
+      el.style.height = inv + 'vh';
+      el.style.transformOrigin = '0 0';
+      el.style.transform = (ZOOM === 1) ? '' : 'scale(' + ZOOM + ')';
+    }
+  }
+
+  // volume riproduzione per-schermo: video nativi, player YouTube API,
+  // embed YouTube (comandi postMessage) e app in iframe (news_tv ecc.)
+  function applyVolume() {
+    var i, v = stage.querySelectorAll('video');
+    for (i = 0; i < v.length; i++) {
+      try {
+        v[i].volume = VOLUME / 100;
+        if (!v[i].paused) v[i].muted = (VOLUME <= 0);
+      } catch (e) {}
+    }
+    if (ytPlayer) {
+      try {
+        if (VOLUME > 0) { ytPlayer.unMute(); ytPlayer.setVolume(VOLUME); }
+        else { ytPlayer.mute(); }
+      } catch (e) {}
+    }
+    var fr = stage.querySelectorAll('iframe');
+    for (i = 0; i < fr.length; i++) {
+      try {
+        var src = fr[i].src || '';
+        if (src.indexOf('youtube-nocookie.com/embed') !== -1 ||
+            src.indexOf('youtube.com/embed') !== -1) {
+          fr[i].contentWindow.postMessage(
+            '{"event":"command","func":"' +
+            (VOLUME > 0 ? 'unMute' : 'mute') + '","args":[]}', '*');
+          if (VOLUME > 0) {
+            fr[i].contentWindow.postMessage(
+              '{"event":"command","func":"setVolume","args":[' +
+              VOLUME + ']}', '*');
+          }
+        }
+        // app same-origin (es. news_tv): protocollo interno volume
+        fr[i].contentWindow.postMessage(
+          { type: 'volume', value: VOLUME }, '*');
+      } catch (e) {}
+    }
+  }
+
   function render(c) {
     if (!c) return;
     current = c;
@@ -231,6 +290,12 @@
       v.setAttribute('muted', ''); v.setAttribute('playsinline', '');
       v.setAttribute('webkit-playsinline', '');
       v.onerror = showIdle;
+      v.addEventListener('playing', function () {
+        // autoplay parte muto (policy browser): tolgo il muto solo a
+        // riproduzione avviata — consentito senza gesto utente
+        v.volume = VOLUME / 100;
+        v.muted = (VOLUME <= 0);
+      });
       stage.appendChild(v);
       var p = v.play(); if (p && p.catch) p.catch(function () {});
     } else if (tipo === 'image') {
@@ -267,8 +332,14 @@
             events: {
               onStateChange: function (e) {
                 if (e.data === YT.PlayerState.ENDED) { next(); }
-                else if (e.data === YT.PlayerState.PLAYING && ytWaitTimer) {
-                  clearTimeout(ytWaitTimer); ytWaitTimer = null;
+                else if (e.data === YT.PlayerState.PLAYING) {
+                  if (ytWaitTimer) {
+                    clearTimeout(ytWaitTimer); ytWaitTimer = null;
+                  }
+                  if (VOLUME > 0) {
+                    try { e.target.unMute(); e.target.setVolume(VOLUME); }
+                    catch (err) {}
+                  }
                 }
               },
               onError: function () { setTimeout(next, 3000); }
@@ -283,6 +354,7 @@
         f.setAttribute('frameborder', '0');
         f.setAttribute('allow', 'autoplay; fullscreen; encrypted-media');
         f.setAttribute('allowfullscreen', '');
+        f.onload = applyVolume;   // il player API risponde solo dopo load
         stage.appendChild(f);
       }
     } else if (tipo === 'url') {
@@ -305,7 +377,7 @@
       f.setAttribute('allow',
         'autoplay; fullscreen; encrypted-media; picture-in-picture');
       var loaded = false;
-      f.onload = function () { loaded = true; };
+      f.onload = function () { loaded = true; applyVolume(); };
       f.onerror = function () { showIdle(); };
       stage.appendChild(f);
       // euristica anti X-Frame-Options: niente load entro 12s -> idle
@@ -319,6 +391,8 @@
     } else {
       showIdle();
     }
+    applyZoom();
+    applyVolume();
   }
 
   // ---- WebSocket con riconnessione automatica (backoff esponenziale)
@@ -342,10 +416,17 @@
   socket.on('connect', function () {
     setStatus('online', false);
     join(); // il server risponde con il contenuto corrente -> riallineamento
+    heartbeat();
   });
   socket.on('disconnect', function () { setStatus('offline - riconnessione...', true); });
   socket.io.on('reconnect_attempt', function () { setStatus('riconnessione...', true); });
   socket.on('content', render);
+  socket.on('device_settings', function (d) {
+    var z = +((d && d.zoom) || 1) || 1;
+    if (z !== ZOOM) { ZOOM = z; applyZoom(); }
+    var vol = Math.max(0, Math.min(100, +((d && d.volume) || 0) || 0));
+    if (vol !== VOLUME) { VOLUME = vol; applyVolume(); }
+  });
   socket.on('force_reload', function (d) {
     if (d && d.redirect) { window.location.href = d.redirect; }
     else { window.location.reload(true); }
@@ -367,6 +448,32 @@
     }, 8000);
   });
   socket.on('stato', function () {}); // broadcast admin: ignorato dal player
+
+  // ---- telemetria verso /admin: contenuto attualmente mostrato,
+  //      schermata pairing visibile, ultimo errore JS, persistenza
+  //      localStorage (diagnostica disallineamenti admin/schermo)
+  var lastError = '';
+  window.addEventListener('error', function (e) {
+    lastError = (e.message || 'errore script') +
+                (e.filename ? ' @ ' + e.filename + ':' + (e.lineno || 0) : '');
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    var rj = e.reason;
+    lastError = 'promise: ' + ((rj && rj.message) || rj || 'rifiutata');
+  });
+  function heartbeat() {
+    socket.emit('heartbeat', {
+      device_id: DEVICE_ID,
+      gruppo: GRUPPO,
+      user_agent: navigator.userAgent,
+      url: (current && (current.url_raw || current.url)) || '',
+      tipo: (current && current.tipo) || '',
+      idle_shown: !!stage.querySelector('#idle'),
+      storage_ok: STORAGE_OK,
+      last_error: lastError
+    });
+  }
+  setInterval(heartbeat, 30000);
 
   // primo render da payload server-side (evita flash nero)
   render(INITIAL);
