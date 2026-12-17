@@ -359,10 +359,16 @@
       }
     } else if (tipo === 'url') {
       // mode 'proxy': la pagina passa dal proxy server-side che rimuove
-      // X-Frame-Options/CSP -> iframe funziona e il controllo WS resta attivo
-      var src = (c.mode === 'proxy')
-        ? '/proxy?u=' + encodeURIComponent(c.url_raw || url)
-        : url;
+      // X-Frame-Options/CSP -> iframe funziona e il controllo WS resta attivo.
+      // URL http:// su player HTTPS: forzati via proxy anche in mode iframe
+      // — il browser upgradea la navigazione (Mixed Content) e l'evento
+      // load dell'iframe non e' affidabile -> dopo 12s scatta lo showIdle
+      // (schermata pairing) pur essendo il device associato.
+      var raw = c.url_raw || url;
+      var proxied = (c.mode === 'proxy') ||
+                    (location.protocol === 'https:' &&
+                     raw.indexOf('http://') === 0);
+      var src = proxied ? '/proxy?u=' + encodeURIComponent(raw) : url;
       var f = document.createElement('iframe');
       f.src = src;
       f.setAttribute('frameborder', '0');
@@ -380,10 +386,15 @@
       f.onload = function () { loaded = true; applyVolume(); };
       f.onerror = function () { showIdle(); };
       stage.appendChild(f);
-      // euristica anti X-Frame-Options: niente load entro 12s -> idle
-      iframeTimer = setTimeout(function () {
-        if (!loaded) showIdle();
-      }, 12000);
+      // euristica anti X-Frame-Options: niente load entro 12s -> idle.
+      // Per URL proxati (same-origin) load scatta sempre — anche su
+      // 403/502 — quindi il timer non serve e rischia falsi positivi
+      // mentre il proxy sta ancora scaricando (timeout upstream 20s).
+      if (!proxied) {
+        iframeTimer = setTimeout(function () {
+          if (!loaded) showIdle();
+        }, 12000);
+      }
     } else if (tipo === 'connecting') {
       // gruppo in fase di risoluzione via WS: niente pairing screen
       // (arriva solo se il server invia esplicitamente contenuto 'idle')

@@ -269,6 +269,22 @@ def check_frameable(url):
     return True
 
 
+def auto_mode_for(url):
+    """Risolve mode 'auto' per un contenuto URL esterno.
+
+    'proxy' se:
+    - la pagina non e' frameabile (X-Frame-Options/CSP frame-ancestors), o
+    - l'URL e' http:// e la richiesta arriva in HTTPS: il player HTTPS
+      upgradea/blocca l'iframe come Mixed Content e l'evento load non e'
+      affidabile (dopo 12s lo schermo finirebbe in idle/pairing).
+    Per media/immagini/youtube il mode e' irrilevante: 'iframe'."""
+    if detect_tipo(url) != "url":
+        return "iframe"
+    if urlparse(url).scheme == "http" and request.is_secure:
+        return "proxy"
+    return "iframe" if check_frameable(url) else "proxy"
+
+
 def allowed_proxy_urls():
     """URL esterni proxy-abili: solo quelli configurati nei gruppi/dispositivi."""
     with state_lock:
@@ -1846,8 +1862,8 @@ def api_contenuto():
     if mode not in VALID_MODES:
         mode = "auto"
     tipo = detect_tipo(url)
-    if tipo == "url" and mode == "auto":
-        mode = "iframe" if check_frameable(url) else "proxy"
+    if mode == "auto":
+        mode = auto_mode_for(url)
     elif tipo != "url":
         mode = "iframe"  # irrilevante per media, normalizzato
     with state_lock:
@@ -2012,8 +2028,8 @@ def api_dispositivo_contenuto(dev_id):
             if mode not in VALID_MODES:
                 mode = "auto"
             tipo = detect_tipo(url)
-            if tipo == "url" and mode == "auto":
-                mode = "iframe" if check_frameable(url) else "proxy"
+            if mode == "auto":
+                mode = auto_mode_for(url)
             elif tipo != "url":
                 mode = "iframe"
             dev["contenuto"] = {"url": url, "tipo": tipo, "mode": mode,
@@ -2185,6 +2201,8 @@ def api_schedules_save():
             mode = data.get("mode", "iframe")
             if mode not in VALID_MODES:
                 mode = "iframe"
+            if mode == "auto":
+                mode = auto_mode_for(url)
             if target != "all" and not target.startswith(("group:",
                                                           "device:")):
                 target = ("device:" if target in state["dispositivi"]
@@ -2283,8 +2301,8 @@ def api_gruppo_default(nome):
                 mode = data.get("mode", "auto")
                 if mode not in VALID_MODES:
                     mode = "auto"
-                if tipo == "url" and mode == "auto":
-                    mode = "iframe" if check_frameable(url) else "proxy"
+                if mode == "auto":
+                    mode = auto_mode_for(url)
                 elif tipo != "url":
                     mode = "iframe"
                 d = {"url": url, "tipo": tipo, "mode": mode}
